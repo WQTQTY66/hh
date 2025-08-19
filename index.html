@@ -1,0 +1,416 @@
+# =============================
+# File: backend/app/valuation.py
+# =============================
+from __future__ import annotations
+from dataclasses import dataclass
+from typing import Dict, Any, List, Tuple
+import math
+import re
+import json
+import hashlib
+from pathlib import Path
+
+DOMAIN_RE = re.compile(r"^(?!-)[A-Za-z0-9-]{1,63}(?<!-)\.[A-Za-z]{2,}$")
+
+# Default weights (can be tuned). Keep deterministic constants only.
+DEFAULT_WEIGHTS = {
+    "len_1": 1.8,
+    "len_2": 1.45,
+    "len_3": 1.2,
+    "len_4": 1.0,
+    "len_5": 0.9,
+    "len_6_plus": 0.75,
+
+    "letters_only": 1.12,
+    "has_numbers": 0.9,
+    "has_hyphen": 0.85,
+
+    "tld_com": 1.6,
+    "tld_org": 1.25,
+    "tld_net": 1.2,
+    "tld_io": 1.35,
+    "tld_ai": 1.5,
+    "tld_other": 0.85,
+
+    "single_word": 1.5,
+    "two_words": 1.15,
+    "multi_words": 0.9,
+
+    "brandable": 1.2,
+    "dictionary": 1.35,
+
+    "recent_activity": 1.0,  # keep 1.0 unless you import time-decay data
+
+    "base_scale": 900.0,     # base dollar scale
+}
+
+SIMPLE_WORDLIST = set(
+    """
+    time year way day man thing woman life child world school state family student group
+    country problem hand part place case week company system program question work
+    night point home water room mother area money story fact month lot right study
+    book eye job word business issue side kind head house service friend father power
+    hour game line end member law car city community name president team minute idea
+    kid body information back parent face others level office door health person art
+    war history party result change morning reason research girl guy moment air teacher
+    force education foot boy age policy everything process music market sense service
+    company tech ai cloud grid ocean energy hydro green smart
+    """.split()
+)
+
+@dataclass
+class Breakdown:
+    base: float
+    length_mult: float
+    charset_mult: float
+    tld_mult: float
+    words_mult: float
+    meaning_mult: float
+    final_price: float
+
+
+def normalize_domain(domain: str) -> str:
+    return domain.strip().lower()
+
+
+def validate_domain(domain: str) -> None:
+    if not DOMAIN_RE.match(domain.strip()):
+        raise ValueError("Invalid domain format. Use e.g., example.com")
+
+
+def word_features(sld: str) -> Tuple[int, bool, bool, bool]:
+    """Return: (word_count, is_dictionary_single, is_brandable, has_number_or_hyphen)"""
+    has_num = any(c.isdigit() for c in sld)
+    has_hyphen = "-" in sld
+    tokens = re.split(r"[-]", sld)
+    tokens = [t for t in tokens if t]
+    word_count = len(tokens)
+
+    is_dict_single = word_count == 1 and tokens[0] in SIMPLE_WORDLIST
+    # crude brandable: pronounceable-like and no digits/hyphen
+    vowels = set("aeiou")
+    vowel_ratio = (sum(1 for c in sld if c in vowels) + 1) / (len(sld) + 1)
+    is_brandable = (0.25 <= vowel_ratio <= 0.55) and not has_num and not has_hyphen
+    return word_count, is_dict_single, is_brandable, (has_num or has_hyphen)
+
+
+def tld_weight(tld: str) -> float:
+    key = f"tld_{tld}"
+    if key in DEFAULT_WEIGHTS:
+        return DEFAULT_WEIGHTS[key]
+    return DEFAULT_WEIGHTS["tld_other"]
+
+
+def length_weight(n: int) -> float:
+    if n == 1:
+        return DEFAULT_WEIGHTS["len_1"]
+    if n == 2:
+        return DEFAULT_WEIGHTS["len_2"]
+    if n == 3:
+        return DEFAULT_WEIGHTS["len_3"]
+    if n == 4:
+        return DEFAULT_WEIGHTS["len_4"]
+    if n == 5:
+        return DEFAULT_WEIGHTS["len_5"]
+    return DEFAULT_WEIGHTS["len_6_plus"]
+
+
+def stable_hash_float(domain: str) -> float:
+    """Produce a tiny deterministic jitter from the domain to avoid ties.
+    Value in [0.98, 1.02] using SHA256, no randomness.
+    """
+    h = hashlib.sha256(domain.encode("utf-8")).hexdigest()
+    # take first 8 hex chars -> int
+    iv = int(h[:8], 16)
+    frac = (iv % 4001) / 100000.0  # 0..0.04000
+    return 0.98 + frac  # 0.98 .. 1.02000 (deterministic)
+
+
+def load_golden_values(path: str | Path) -> Dict[str, float]:
+    p = Path(path)
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return {normalize_domain(k): float(v) for k, v in data.items()}
+    except Exception:
+        return {}
+
+
+class DeterministicValuator:
+    def __init__(self, golden_path: str | Path = "data/golden_values.json") -> None:
+        self.golden_path = golden_path
+        self.golden = load_golden_values(golden_path)
+
+    def refresh_golden(self) -> None:
+        self.golden = load_golden_values(self.golden_path)
+
+    def appraise(self, domain: str) -> Dict[str, Any]:
+        d = normalize_domain(domain)
+        validate_domain(d)
+        if d in self.golden:
+            price = float(self.golden[d])
+            return {
+                "domain": d,
+                "price": round(price, 2),
+                "confidence": 0.92,
+                "forced": True,
+                "breakdown": {
+                    "note": "Price forced by golden values mapping",
+                },
+            }
+
+        sld, tld = d.split(".", 1)
+        n = len(sld)
+        base = DEFAULT_WEIGHTS["base_scale"]
+
+        # multipliers
+        m_len = length_weight(n)
+        word_count, is_dict_single, is_brandable, has_num_or_hyphen = word_features(sld)
+
+        m_charset = DEFAULT_WEIGHTS["letters_only"]
+        if has_num_or_hyphen:
+            # prefer penalty if numbers or hyphen
+            m_charset = DEFAULT_WEIGHTS["has_numbers"] if any(c.isdigit() for c in sld) else DEFAULT_WEIGHTS["has_hyphen"]
+
+        m_tld = tld_weight(tld)
+
+        if word_count == 1:
+            m_words = DEFAULT_WEIGHTS["single_word"]
+        elif word_count == 2:
+            m_words = DEFAULT_WEIGHTS["two_words"]
+        else:
+            m_words = DEFAULT_WEIGHTS["multi_words"]
+
+        m_meaning = 1.0
+        if is_dict_single:
+            m_meaning *= DEFAULT_WEIGHTS["dictionary"]
+        if is_brandable:
+            m_meaning *= DEFAULT_WEIGHTS["brandable"]
+
+        m_recent = DEFAULT_WEIGHTS["recent_activity"]
+
+        price = base * m_len * m_charset * m_tld * m_words * m_meaning * m_recent
+        price *= stable_hash_float(d)  # tiny deterministic variation only
+
+        # normalize to typical market ranges
+        price = max(50.0, price)
+        price = float(round(price, 2))
+
+        return {
+            "domain": d,
+            "price": price,
+            "confidence": 0.78 if not is_dict_single else 0.86,
+            "forced": False,
+            "breakdown": {
+                "base": base,
+                "length_mult": m_len,
+                "charset_mult": m_charset,
+                "tld_mult": m_tld,
+                "words_mult": m_words,
+                "meaning_mult": m_meaning,
+                "recent_activity": m_recent,
+                "stable_hash": round(stable_hash_float(d), 5),
+            },
+        }
+
+
+# =============================
+# File: backend/app/availability.py
+# =============================
+from __future__ import annotations
+from typing import Dict, Any
+import datetime as dt
+
+# NOTE: This is a safe placeholder. Replace with real WHOIS/registrar API calls.
+# Keep return shape stable & deterministic for the same input.
+
+def check_availability(domain: str) -> Dict[str, Any]:
+    # Simple deterministic pseudo-check: not authoritative!
+    # For production, integrate WhoisXMLAPI, IANA, or registrar APIs.
+    # Here we mark domains with length<=3 in .com as TAKEN, else AVAILABLE.
+    sld, tld = domain.split(".", 1)
+    status = "TAKEN" if (tld == "com" and len(sld) <= 3) else "UNKNOWN"
+    return {
+        "domain": domain,
+        "status": status,
+        "checked_at": dt.datetime.utcnow().isoformat() + "Z",
+        "provider": "placeholder",
+    }
+
+
+# =============================
+# File: backend/app/cache.py
+# =============================
+from __future__ import annotations
+from typing import Dict, Any
+import time
+
+class InMemoryCache:
+    def __init__(self) -> None:
+        self._store: Dict[str, Any] = {}
+
+    def get(self, key: str):
+        return self._store.get(key)
+
+    def set(self, key: str, value: Any, ttl_seconds: int | None = None):
+        self._store[key] = value
+
+CACHE = InMemoryCache()
+
+
+# =============================
+# File: backend/app/main.py
+# =============================
+from __future__ import annotations
+from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from typing import Dict, Any
+import json
+from pathlib import Path
+
+from .valuation import DeterministicValuator, validate_domain, normalize_domain
+from .availability import check_availability
+from .cache import CACHE
+
+app = FastAPI(title="Deterministic Domain Appraiser", version="0.1.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+valuator = DeterministicValuator()
+
+class AppraiseRequest(BaseModel):
+    domain: str
+
+@app.post("/api/appraise")
+def appraise(req: AppraiseRequest) -> Dict[str, Any]:
+    d = normalize_domain(req.domain)
+    try:
+        validate_domain(d)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    cache_key = f"appraise:{d}"
+    cached = CACHE.get(cache_key)
+    if cached:
+        return cached
+
+    result = valuator.appraise(d)
+    result["availability"] = check_availability(d)
+    CACHE.set(cache_key, result)
+    return result
+
+@app.get("/api/domain/{domain}")
+def get_last(domain: str) -> Dict[str, Any]:
+    d = normalize_domain(domain)
+    try:
+        validate_domain(d)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    cached = CACHE.get(f"appraise:{d}")
+    if cached:
+        return cached
+    # compute if not cached to keep API simple
+    result = valuator.appraise(d)
+    result["availability"] = check_availability(d)
+    CACHE.set(f"appraise:{d}", result)
+    return result
+
+@app.post("/api/admin/golden-values")
+def upload_golden(file: UploadFile = File(...)) -> Dict[str, Any]:
+    content = file.file.read()
+    try:
+        data = json.loads(content)
+        # Save to default location
+        Path("data").mkdir(parents=True, exist_ok=True)
+        Path("data/golden_values.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
+        valuator.refresh_golden()
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON: {e}")
+
+    # clear cache to apply new forced values deterministically on next call
+    from .cache import CACHE as _C
+    _C._store.clear()
+    return {"ok": True, "count": len(data)}
+
+
+# =============================
+# File: backend/requirements.txt
+# =============================
+fastapi
+uvicorn
+pydantic
+
+
+# =============================
+# File: docker-compose.yml (root)
+# =============================
+version: "3.9"
+services:
+  api:
+    build: ./backend
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend:/app
+      - ./data:/app/data
+
+# =============================
+# File: backend/Dockerfile
+# =============================
+FROM python:3.11-slim
+WORKDIR /app
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+COPY app ./app
+COPY ../data ./data
+EXPOSE 8000
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+
+
+# =============================
+# File: data/golden_values.json (example)
+# =============================
+{
+  "example.com": 1000.0,
+  "ai.com": 2500000.0
+}
+
+
+# =============================
+# File: README-ADDON.md
+# =============================
+# Deterministic Domain Appraisal – Add-On
+
+This add-on gives you:
+- Deterministic price output (no random seeds).
+- Golden values override via `/api/admin/golden-values`.
+- Simple availability placeholder (replace with real WHOIS/registrar).
+- In-memory cache for identical results when re-querying.
+
+## Quick start
+```bash
+# from repository root
+docker compose up --build
+# Then call:
+curl -X POST http://localhost:8000/api/appraise -H 'Content-Type: application/json' -d '{"domain":"hydrogrid.io"}'
+```
+
+## Force exact values (to match DnRater or a reference you own)
+```bash
+curl -F file=@data/golden_values.json http://localhost:8000/api/admin/golden-values
+```
+
+## Notes
+- Replace `availability.check_availability` with real WHOIS/registrar logic.
+- The `stable_hash_float` adds a *tiny* deterministic factor to avoid identical ties while keeping results stable for the same domain.
+- All multipliers are in `valuation.DEFAULT_WEIGHTS` and can be calibrated offline, but keep constants static for determinism.
